@@ -1,223 +1,78 @@
+# TaskFlow REST API — КП 2-13
 
-# TaskFlow REST API
+Cloudflare Worker + D1 (SQLite). Серверні проєкти й завдання зберігаються окремо від локальних Pinia та IndexedDB.
 
-## 1. Загальна інформація
+## Локальний запуск
 
-Сервер: Cloudflare Workers.
-Локальний запуск: npx wrangler dev.
-Базова адреса: http://localhost:8787.
-Формат обміну даними: JSON.
+```sh
+npm install
+npx wrangler d1 migrations apply taskflow-db --local
+npx wrangler dev --port 8787
+```
 
-API використовує демонстраційний масив завдань.
-Постійне серверне збереження поки не реалізовано.
+Базова адреса: `http://localhost:8787/api`. У `wrangler.jsonc` налаштовано D1 binding `DB` для `taskflow-db`. Міграції `0001_initial.sql` та `0002_add_due_date.sql` створюють таблиці та додають дедлайн. Локальний стан Wrangler не входить до репозиторію.
 
-## 2. Маршрути API
+## Маршрути
 
-| Метод | URL | Призначення |
+| Метод | Шлях | Результат |
 |---|---|---|
-| GET | /api/health | Перевірка сервера |
-| GET | /api/tasks | Список завдань |
-| GET | /api/tasks/{id} | Завдання за ID |
-| POST | /api/tasks/validate | Валідація завдання |
-| GET | /api/stats | Статистика |
-| OPTIONS | /api/... | CORS preflight |
+| GET | /api/health | 200, перевірка D1 |
+| GET | /api/projects | 200, список проєктів |
+| GET | /api/projects/:id | 200, один проєкт |
+| POST | /api/projects | 201, створення |
+| PUT | /api/projects/:id | 200, оновлення |
+| DELETE | /api/projects/:id | 204, видалення |
+| GET | /api/tasks | 200, список завдань |
+| GET | /api/tasks/:id | 200, одне завдання |
+| POST | /api/tasks | 201, створення |
+| PUT | /api/tasks/:id | 200, оновлення |
+| DELETE | /api/tasks/:id | 204, видалення |
+| GET | /api/statistics (або /api/stats) | 200, статистика GROUP BY |
+| OPTIONS | API | 204, CORS preflight |
 
-## 3. Параметри GET /api/tasks
+POST та PUT приймають `Content-Type: application/json`. PUT приймає повний об'єкт редагованих полів; пропущені необов'язкові поля набувають значень за замовчуванням. Ідентифікатори UUID, createdAt та updatedAt формує сервер.
 
-| Параметр | Значення |
-|---|---|
-| status | todo, progress, done |
-| priority | low, medium, high |
-| q | Пошук за назвою та описом |
-| limit | Максимальна кількість записів |
-| offset | Кількість пропущених записів |
-
-limit та offset повинні бути невід'ємними цілими числами.
-
-Параметри можна комбінувати.
-
-Приклад:
-
-GET /api/tasks?status=progress&priority=high
-
-Приклад відповіді:
-
+Проєкт:
 ```json
-{
-  "data": [
-    {
-      "id": 2,
-      "title": "Реалізувати Kanban-дошку",
-      "description": "Налаштувати колонки за статусами",
-      "status": "progress",
-      "priority": "high"
-    }
-  ],
-  "total": 1
-}
+{"name":"Навчальний проєкт","description":"Практична робота"}
 ```
 
-## 4. Перевірка доступності
-
-GET /api/health
-
-HTTP 200:
-
+Завдання (projectId може бути null або ідентифікатором наявного проєкту):
 ```json
-{
-  "status": "ok",
-  "service": "taskflow-api"
-}
+{"title":"Перевірити D1","description":"CRUD","status":"todo","priority":"high","projectId":null,"dueDate":"2026-12-20"}
 ```
 
-## 5. Отримання завдання
+Назва проєкту: 1–100 символів, назва завдання: 1–150, опис: до 2000. Статуси: `todo`, `in_progress`, `done`; пріоритети: `low`, `medium`, `high`. За замовчуванням статус `todo`, пріоритет `medium`, опис порожній, projectId та dueDate — null. Дедлайн має формат YYYY-MM-DD і повинен бути реальною календарною датою.
 
-GET /api/tasks/1
+## Фільтрація, пошук, пагінація
 
-HTTP 200: об'єкт data із завданням.
+`GET /api/tasks?status=done&priority=high&q=D1&limit=5&offset=0`
 
-GET /api/tasks/999
+Параметри необов'язкові; `q` (або `search`) — пошук частини назви через параметризований LIKE. `limit`: 1–100, типово 50; `offset`: 0–100000, типово 0. Список впорядковано за createdAt та id у спадному порядку. Відповідь містить `data`, `total`, `limit`, `offset`, `count`. Окремі записи та список проєктів повертаються у полі `data`.
 
-HTTP 404:
+Статистика повертає `total`, `todo`, `in_progress`, `done`, сумісний псевдонім `progress` та `data` (групи статусів із кількістю).
 
-```json
-{
-  "error": "Not Found",
-  "message": "Завдання не знайдено."
-}
+## База та цілісність
+
+`projects`: id (PK), name, description, createdAt, updatedAt.
+
+`tasks`: id (PK), title, description, status, priority, projectId (FK), createdAt, updatedAt, dueDate.
+
+`projectId REFERENCES projects(id) ON DELETE SET NULL`: завдання не видаляються разом із проєктом. SQL-значення передаються через `prepare().bind()`. Індекси створено для projectId, status та dueDate.
+
+## Помилки та CORS
+
+Помилки мають формат `{"error":"повідомлення"}`. Коди: 400 — неправильні дані/JSON; 403 — неприпустимий Origin; 404 — маршрут або запис відсутній; 405 — метод не підтримується; 415 — неправильний Content-Type; 500 — внутрішня помилка. 204 не містить тіла.
+
+Дозволені origin: `http://localhost:5173`, `http://127.0.0.1:5173`. Методи GET, POST, PUT, DELETE, OPTIONS; заголовок Content-Type. Відповіді не кешуються (`Cache-Control: no-store`).
+
+## Перевірка
+
+```sh
+curl http://localhost:8787/api/health
+curl http://localhost:8787/api/tasks
+curl http://localhost:8787/api/statistics
+npx wrangler deploy --dry-run
 ```
 
-## 6. Валідація завдання
-
-POST /api/tasks/validate
-
-Content-Type: application/json
-
-Приклад запиту:
-
-```json
-{
-  "title": "Перевірити API",
-  "description": "Тестування сервера",
-  "status": "todo",
-  "priority": "high"
-}
-```
-
-Приклад відповіді HTTP 200:
-
-```json
-{
-  "valid": true,
-  "normalized": {
-    "title": "Перевірити API",
-    "description": "Тестування сервера",
-    "status": "todo",
-    "priority": "high"
-  },
-  "message": "Дані перевірено. Збереження до D1 буде в роботі № 10."
-}
-```
-
-Правила валідації:
-
-- Назва: від 1 до 120 символів.
-- Опис: не більше 500 символів.
-- Статус: todo, progress або done.
-- Пріоритет: low, medium або high.
-- Статус за замовчуванням: todo.
-- Пріоритет за замовчуванням: medium.
-
-POST перевіряє дані без створення нового запису.
-
-Приклад помилки HTTP 422:
-
-```json
-{
-  "error": "Validation Error",
-  "fields": {
-    "title": "Назва повинна містити від 1 до 120 символів."
-  }
-}
-```
-
-## 7. Пагінація
-
-GET /api/tasks?limit=2&offset=1
-
-Повертаються завдання з ID 2 та 3.
-
-Поля відповіді:
-
-- data — масив повернених завдань;
-- total — загальна кількість після фільтрації;
-- limit — обмеження кількості;
-- offset — зміщення;
-- count — фактична кількість повернених записів.
-
-## 8. Серверна статистика
-
-GET /api/stats
-
-HTTP 200:
-
-```json
-{
-  "total": 3,
-  "todo": 1,
-  "progress": 1,
-  "done": 1
-}
-```
-
-Статистика формується незалежно від Pinia та IndexedDB.
-
-## 9. HTTP-коди
-
-| Код | Значення |
-|---|---|
-| 200 | Успішний запит |
-| 204 | Успішний CORS preflight |
-| 400 | Некоректний JSON або формат тіла |
-| 403 | Заборонений origin для preflight |
-| 404 | Ресурс або маршрут не знайдено |
-| 405 | Метод не підтримується |
-| 422 | Помилка валідації |
-
-## 10. CORS
-
-Дозволені origins:
-
-- http://localhost:5173
-- http://127.0.0.1:5173
-
-Дозволені методи: GET, POST, OPTIONS.
-Дозволений заголовок: Content-Type.
-Access-Control-Max-Age: 600.
-Cache-Control: no-store для JSON-відповідей.
-
-## 11. Клієнтський модуль
-
-Файл: src/services/taskflowApi.js
-
-Доступні функції:
-
-- apiRequest()
-- getHealth()
-- getTasks()
-- getTask()
-- validateTask()
-- getStats()
-
-Тайм-аут за замовчуванням: 5000 мс.
-Для скасування запиту використовується AbortController.
-При перевищенні часу повертається помилка TIMEOUT.
-
-Адреса API налаштовується через VITE_TASKFLOW_API_URL.
-
-## 12. Обмеження
-
-API не використовує Cloudflare D1.
-Автентифікація відсутня.
-Дані демонстраційні.
-Синхронізація з Pinia та IndexedDB не виконується.
+Локальне тестування включає CRUD, валідацію, зовнішній ключ, SQL-фільтри, пошук, дедлайн, статистику, пагінацію, некоректний JSON та видалення відсутнього запису. API не має автентифікації; CORS не замінює контроль доступу. Публічне розгортання не передбачено. Синхронізація D1 з IndexedDB не реалізована.
